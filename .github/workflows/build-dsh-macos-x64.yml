@@ -312,7 +312,9 @@ jobs:
           set -euo pipefail
           {
             echo "> Intel (x86_64) 构建，由 GitHub Actions 从上游 \`${UPSTREAM}\` 的 \`${TAG}\` 编译。"
-            echo "> 未签名（ad-hoc），安装后如被 Gatekeeper 拦截执行 \`xattr -cr\`。"
+            echo "> 由本地自签证书 \`DSH Local Signing\`（SHA-1 5f5c256b…）签名，指定要求为 \`identifier \"com.deepseek.harness\" and certificate root = H\"5f5c…\"\`。"
+            echo "> 首次安装如被 Gatekeeper 拦截，执行 \`xattr -cr \"/Applications/DeepSeek Harness.app\"\`。"
+            echo "> 签名身份固定，屏幕录制等 TCC 授权在后续更新中保持有效。"
             echo
             echo "---"
             echo
