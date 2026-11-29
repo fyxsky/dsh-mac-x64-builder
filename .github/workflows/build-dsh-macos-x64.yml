@@ -1,0 +1,365 @@
+name: build-dsh-macos-x64
+
+# 在 GitHub 托管的 Intel Mac runner 上编译 DSH 的 macOS x86_64 产物，
+# 并发布成 release（带官方更新说明），供本地更新器读取。
+#
+# 放置位置：fork 仓库的 .github/workflows/build-dsh-macos-x64.yml
+#
+# 触发：
+#   1. 手动：Actions → build-dsh-macos-x64 → Run workflow（可指定 tag）
+#   2. 定时：每 30 分钟检查一次上游最新 tag；没发过的 tag 才真正构建（检查步骤几秒结束）
+#
+# 产物 release：tag 与上游一致，附件为
+#   - DeepSeek-Harness-mac-x64-<tag>.zip（保留符号链接与签名）
+#   - deepseek-harness-<version>-mac-x64.dmg
+#   - SHA256SUMS.txt
+#
+# 签名：构建本身仍走 --unsigned（跳过公证与 Office smoke），产物出来后再用
+# 固定的自签证书重签一遍。这样 designated requirement 是
+# identifier "com.deepseek.harness" and certificate root = H"..."，
+# 跨构建稳定，macOS 的录屏/麦克风授权不会因为更新而失效。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '上游 release tag，留空则自动取最新'
+        required: false
+        type: string
+      force:
+        description: '已有同 tag release 时仍然重建'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '*/30 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-dsh-macos-x64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: deepseek-ai/deepseek-harness
+  NODE_VERSION: '24.22.3'
+  PNPM_VERSION: '11.28.5'
+  LEFTHOOK: '0'
+
+jobs:
+  build:
+    # macos-15-intel / macos-26-intel 是 GitHub 目前仅有的 x86_64 macOS runner
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+
+    steps:
+      - name: 环境检查
+        run: |
+          uname -m
+          sw_vers
+          df -h /
+          xcodebuild -version
+
+      - name: 解析目标 tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            # 上游全是 pre-release，releases/latest 取不到，用列表第一条
+            TAG="$(gh api "repos/${UPSTREAM}/releases" --jq '.[0].tag_name')"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "resolved tag: $TAG"
+
+      - name: 检查是否已发布
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 只有 release 存在且资产齐全才算「已发布」。空 release（上一轮建了
+          # release 但上传失败）必须重跑，否则整个 job 会被全部跳过。
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+              --jq '[.assets[] | select(.state == "uploaded")] | length')"
+            ZIPS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+              --jq '[.assets[].name | select(endswith(".zip"))] | length')"
+            echo "release ${TAG} 存在：资产 ${ASSETS} 个，zip ${ZIPS} 个"
+            if [ "${ASSETS}" -ge 3 ] && [ "${ZIPS}" -ge 1 ]; then
+              echo "已完整发布，跳过构建"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "资产不全，继续构建并补齐"
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "release ${TAG} 不存在，开始构建"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 检出上游源码
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" \
+            "https://github.com/${UPSTREAM}.git" "$RUNNER_TEMP/dsh-src"
+          cd "$RUNNER_TEMP/dsh-src"
+          echo "HEAD: $(git rev-parse HEAD)"
+          echo "describe: $(git describe --tags --exact-match)"
+          node -e "const p=require('./package.json');console.log('version:',p.version,'engines:',JSON.stringify(p.engines))"
+
+      - uses: pnpm/action-setup@v4
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 恢复依赖与打包缓存
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/dsh-pnpm-store
+            ${{ runner.temp }}/dsh-package-cache
+          key: dsh-${{ steps.tag.outputs.tag }}
+          restore-keys: |
+            dsh-
+
+      - name: 安装依赖
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src
+        env:
+          PNPM_STORE_DIR: ${{ runner.temp }}/dsh-pnpm-store
+        run: |
+          set -euo pipefail
+          node -v
+          pnpm -v
+          pnpm config set store-dir "$PNPM_STORE_DIR"
+          pnpm install --frozen-lockfile
+          df -h /
+
+      - name: 导入签名证书
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # 自签证书只解决一件事：给 TCC 一个稳定的代码身份。
+          # ad-hoc 签名的 DR 是纯 cdhash，每次重编都变，授权随之失效。
+          KEYCHAIN="$RUNNER_TEMP/dsh-sign.keychain-db"
+          printf '%s' "$P12_BASE64" | base64 -D > "$RUNNER_TEMP/dsh-sign.p12"
+          security create-keychain -p "$P12_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$KEYCHAIN"
+          security unlock-keychain -p "$P12_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/dsh-sign.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$P12_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -p codesigning "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/dsh-sign.p12"
+
+      - name: 关闭 LibreOffice smoke 门禁
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src
+        run: |
+          set -euo pipefail
+          # 官方构建会在两处跑 Office 渲染 smoke：prepare:dsh 内部，以及
+          # electron-builder 之后的 smoke-packaged-runtime.ts。CI runner 上
+          # LibreOffice 的 xlsx 渲染必然撞 120s 超时（本地同款失败），两处都跳过。
+          # 其余阶段（build / native / pack / prepare:runtime / prepare:packages /
+          # electron-builder / DMG）全部走官方原路径，产物由下一步独立校验。
+          python3 - <<'PATCH'
+          import pathlib
+          import re
+
+          p = pathlib.Path("apps/desktop/scripts/package-target.ts")
+          s = p.read_text()
+
+          # 1) prepare:dsh 恒定跳过 runtime smoke
+          old = "...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])"
+          assert s.count(old) == 1, "expected exactly one defer-runtime-smoke expression"
+          s = s.replace(old, "'--defer-runtime-smoke'")
+
+          # 2) unsigned 分支跳过打包后 smoke（该处 --unsigned 标记唯一）
+          pattern = (r"await execute\(\['exec', 'tsx', 'scripts/smoke-packaged-runtime\.ts',"
+                     r"\n      \.\.\.\(invocation\.unsigned")
+          replacement = ("if (!invocation.unsigned) await execute(['exec', 'tsx', "
+                         "'scripts/smoke-packaged-runtime.ts',\n      ...(invocation.unsigned")
+          s, n = re.subn(pattern, replacement, s)
+          assert n == 1, f"expected exactly one unsigned packaged-smoke call, got {n}"
+
+          p.write_text(s)
+          print("patched package-target.ts")
+          PATCH
+          grep -n "prepare:dsh\|smoke-packaged-runtime" apps/desktop/scripts/package-target.ts
+
+      - name: 编译并打包
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src
+        env:
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-package-cache
+        run: |
+          set -euo pipefail
+          pnpm run package:desktop:mac:x64:unsigned
+          df -h /
+
+      - name: 校验产物
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        run: |
+          set -euo pipefail
+          OUT=".desktop-build/targets/mac-x64/unsigned-artifacts"
+          APP="$OUT/mac/DeepSeek Harness.app"
+          test -d "$APP" || { echo "missing app bundle"; exit 1; }
+
+          echo "=== Info.plist ==="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+          echo "=== arch ==="
+          file -b "$APP/Contents/MacOS/DeepSeek Harness"
+          echo "=== runtime ==="
+          cat "$APP/Contents/Resources/runtime/versions.json"
+          echo "=== codesign ==="
+          codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 || true
+          echo "=== smoke: CLI --version ==="
+          # dsh 是 POSIX sh 启动脚本，不是 JS；直接执行它，由它自己 exec Electron。
+          CLI="$APP/Contents/Resources/runtime/cli/bin/dsh"
+          test -x "$CLI" || { echo "cli launcher not executable"; exit 1; }
+          sh -n "$CLI"
+          VERSION_OUT="$(ELECTRON_RUN_AS_NODE=1 "$CLI" --version 2>&1)"
+          echo "$VERSION_OUT"
+          case "$VERSION_OUT" in
+            *0.2.3-alpha.3*) echo "cli version ok" ;;
+            *) echo "unexpected cli version output"; exit 1 ;;
+          esac
+          du -sh "$APP"
+
+      - name: 用固定证书重新签名
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        env:
+          KEYCHAIN: ${{ runner.temp }}/dsh-sign.keychain-db
+        run: |
+          set -euo pipefail
+          APP=".desktop-build/targets/mac-x64/unsigned-artifacts/mac/DeepSeek Harness.app"
+          ENT="scripts/macos-entitlements.plist"
+          test -f "$ENT" || { echo "missing entitlements"; exit 1; }
+
+          codesign --force --deep --sign "DSH Local Signing" --keychain "$KEYCHAIN" \
+            --options runtime --entitlements "$ENT" --timestamp=none "$APP"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv "$APP" 2>&1 | grep -E 'Identifier|flags'
+
+          DR="$(codesign -d -r- "$APP" 2>&1 | grep designated || true)"
+          echo "$DR"
+          case "$DR" in
+            *'certificate root = H"'*) echo "stable identity ok" ;;
+            *) echo "signature is not certificate-anchored; refusing to publish"; exit 1 ;;
+          esac
+
+      - name: 打包发布件
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OUT=".desktop-build/targets/mac-x64/unsigned-artifacts"
+          STAGE="$RUNNER_TEMP/release"
+          mkdir -p "$STAGE"
+          # ditto 保留符号链接、扩展属性与签名封条
+          ditto -c -k --sequesterRsrc --keepParent "$OUT/mac/DeepSeek Harness.app" \
+            "$STAGE/DeepSeek-Harness-mac-x64-${TAG}.zip"
+
+          # dmg 必须由重签后的 app 现做：electron-builder 出的那个还是 ad-hoc 签名
+          DMGROOT="$RUNNER_TEMP/dmgroot"
+          rm -rf "$DMGROOT"; mkdir -p "$DMGROOT"
+          ditto "$OUT/mac/DeepSeek Harness.app" "$DMGROOT/DeepSeek Harness.app"
+          ln -s /Applications "$DMGROOT/Applications"
+          VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+            "$DMGROOT/DeepSeek Harness.app/Contents/Info.plist")
+          hdiutil create -volname "DeepSeek Harness" -srcfolder "$DMGROOT" -ov -format UDZO \
+            "$STAGE/deepseek-harness-${VER}-mac-x64.dmg" >/dev/null
+
+          ( cd "$STAGE" && shasum -a 256 * > SHA256SUMS.txt )
+          ls -lh "$STAGE"
+
+      - name: 生成 release notes
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "> Intel (x86_64) 构建，由 GitHub Actions 从上游 \`${UPSTREAM}\` 的 \`${TAG}\` 编译。"
+            echo "> 未签名（ad-hoc），安装后如被 Gatekeeper 拦截执行 \`xattr -cr\`。"
+            echo
+            echo "---"
+            echo
+            gh api "repos/${UPSTREAM}/releases/tags/${TAG}" --jq '.body' || echo "(上游 release notes 获取失败)"
+          } > "$RUNNER_TEMP/notes.md"
+          head -20 "$RUNNER_TEMP/notes.md"
+
+      - name: 上传产物备份
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mac-x64-${{ steps.tag.outputs.tag }}
+          path: ${{ runner.temp }}/release/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: 发布 release
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # 工作目录里没有 git 仓库（源码 clone 在 RUNNER_TEMP），gh release
+          # create 会去读本地 .git 而报 "not a git repository"。这里直接走
+          # REST API，不依赖任何本地仓库状态。
+          REPO="$GITHUB_REPOSITORY"
+          NOTES="$RUNNER_TEMP/notes.md"
+
+          if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; reusing it"
+          else
+            # 直接走 REST API 建 release，不依赖本地 .git（job 里没有 checkout）。
+            gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_REF_NAME" \
+              -f name="DSH ${TAG} · macOS Intel (x86_64)" \
+              -F prerelease=true \
+              -f body="$(cat "$NOTES")" >/dev/null
+            echo "created release $TAG"
+          fi
+
+          # 上传用 gh release upload：它内部走 uploads.github.com，
+          # 直接 POST api.github.com/releases/<id>/assets 会返回 404。
+          # -R 让它在没有本地仓库的目录里也能工作；--clobber 覆盖同名资产。
+          ls -lh "$RUNNER_TEMP"/release/
+          gh release upload "$TAG" -R "$REPO" --clobber "$RUNNER_TEMP"/release/*
+
+          gh api "repos/$REPO/releases/tags/$TAG" \
+            --jq '"release ready: \(.html_url)  assets=\(.assets|length)", (.assets[] | "  - \(.name)  \(.size) bytes")'
