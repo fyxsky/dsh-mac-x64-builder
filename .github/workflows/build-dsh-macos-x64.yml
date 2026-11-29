@@ -297,7 +297,7 @@ jobs:
           ln -s /Applications "$DMGROOT/Applications"
           VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
             "$DMGROOT/DeepSeek Harness.app/Contents/Info.plist")
-          hdiutil create -volname "DeepSeek Harness" -srcfolder "$DMGROOT" -ov -format UDZO \
+          hdiutil create -volname "DeepSeek Harness" -srcfolder "$DMGROOT" -ov -format UDBZ \
             "$STAGE/deepseek-harness-${VER}-mac-x64.dmg" >/dev/null
 
           ( cd "$STAGE" && shasum -a 256 * > SHA256SUMS.txt )
