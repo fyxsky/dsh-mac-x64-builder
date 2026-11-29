@@ -363,3 +363,4 @@ jobs:
 
           gh api "repos/$REPO/releases/tags/$TAG" \
             --jq '"release ready: \(.html_url)  assets=\(.assets|length)", (.assets[] | "  - \(.name)  \(.size) bytes")'
+
