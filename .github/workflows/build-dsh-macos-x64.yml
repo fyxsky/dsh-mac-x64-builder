@@ -211,6 +211,53 @@ jobs:
           PATCH
           grep -n "prepare:dsh\|smoke-packaged-runtime" apps/desktop/scripts/package-target.ts
 
+      - name: 关闭 macOS 毛玻璃窗口材质
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src
+        run: |
+          set -euo pipefail
+          # 上游主窗口默认 vibrancy: 'sidebar' + 全透明背景，窗口每帧都要和桌面做材质合成。
+          # Intel iGPU 上 2880×1800 Retina 合成开销持续占用 GPU/WindowServer 时间，
+          # 输入框的按键回声跟着变慢；换成不透明底色后走普通合成路径。
+          # 必须改两处：创建参数，以及 applyBackdrop()——它在每次 show/restore 时
+          # 会把 vibrancy 和透明背景重新贴回去。
+          python3 - <<'PATCH'
+          import pathlib
+          import re
+
+          p = pathlib.Path("apps/desktop/src/main.ts")
+          s = p.read_text()
+
+          # 1) 创建参数：去掉 vibrancy / visualEffectState，背景改为主题感知的不透明色
+          created = re.compile(
+              r"\n(\s*)vibrancy: 'sidebar' as const,\n"
+              r"(?:\1//[^\n]*\n)*"
+              r"\s*visualEffectState: 'active' as const,\n"
+              r"\s*backgroundColor: '#00000000',"
+          )
+          assert len(created.findall(s)) == 1, "expected one darwin vibrancy block"
+          s = created.sub(
+              lambda m: "\n" + m.group(1) + "backgroundColor: chromeFallbackFill(),", s
+          )
+
+          # 2) applyBackdrop()：可见分支不再贴回毛玻璃
+          backdrop = re.compile(
+              r"\n(\s*)window\.setVibrancy\('sidebar'\)\n"
+              r"\s*window\.setBackgroundColor\('#00000000'\)"
+          )
+          assert len(backdrop.findall(s)) == 1, "expected one applyBackdrop else-branch"
+          s = backdrop.sub(
+              lambda m: "\n" + m.group(1) + "window.setBackgroundColor(chromeFallbackFill())",
+              s,
+          )
+
+          assert "vibrancy: 'sidebar'" not in s, "vibrancy still present"
+          assert "setVibrancy('sidebar')" not in s, "setVibrancy still present"
+          p.write_text(s)
+          print("patched main.ts: opaque window chrome")
+          PATCH
+          grep -n "backgroundColor: chromeFallbackFill()" apps/desktop/src/main.ts
+
       - name: 编译并打包
         if: steps.exists.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/dsh-src
@@ -224,6 +271,8 @@ jobs:
       - name: 校验产物
         if: steps.exists.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
           OUT=".desktop-build/targets/mac-x64/unsigned-artifacts"
@@ -239,6 +288,18 @@ jobs:
           cat "$APP/Contents/Resources/runtime/versions.json"
           echo "=== codesign ==="
           codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 || true
+          echo "=== 窗口材质（asar 内 lib/main.js）==="
+          # 打包产物里的 main.js 用双引号，源码是单引号；只认双引号形态，
+          # 这样即使 asar 里带了 sourcemap 也不会被原始 TS 文本误判。
+          ASAR="$APP/Contents/Resources/app.asar"
+          test -f "$ASAR" || { echo "missing app.asar"; exit 1; }
+          if grep -a -q 'vibrancy: "sidebar"' "$ASAR"; then
+            echo "asar 仍含 vibrancy: sidebar —— 源码补丁没进打包"; exit 1
+          fi
+          if grep -a -q 'setVibrancy("sidebar")' "$ASAR"; then
+            echo "asar 仍含 setVibrancy(sidebar) —— applyBackdrop 未改"; exit 1
+          fi
+          echo "chromeFallbackFill() 出现 $(grep -a -o 'chromeFallbackFill()' "$ASAR" | wc -l | tr -d ' ') 次"
           echo "=== smoke: CLI --version ==="
           # dsh 是 POSIX sh 启动脚本，不是 JS；直接执行它，由它自己 exec Electron。
           CLI="$APP/Contents/Resources/runtime/cli/bin/dsh"
@@ -246,8 +307,10 @@ jobs:
           sh -n "$CLI"
           VERSION_OUT="$(ELECTRON_RUN_AS_NODE=1 "$CLI" --version 2>&1)"
           echo "$VERSION_OUT"
+          VER="${TAG#dsh-}"
+          VER="${VER#v}"
           case "$VERSION_OUT" in
-            *0.2.3-alpha.3*) echo "cli version ok" ;;
+            *"$VER"*) echo "cli version ok ($VER)" ;;
             *) echo "unexpected cli version output"; exit 1 ;;
           esac
           du -sh "$APP"
@@ -365,4 +428,3 @@ jobs:
 
           gh api "repos/$REPO/releases/tags/$TAG" \
             --jq '"release ready: \(.html_url)  assets=\(.assets|length)", (.assets[] | "  - \(.name)  \(.size) bytes")'
-
