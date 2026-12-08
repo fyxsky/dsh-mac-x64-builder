@@ -109,6 +109,12 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: 检出构建仓库补丁
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
       - name: 检出上游源码
         if: steps.exists.outputs.skip != 'true'
         env:
@@ -258,6 +264,17 @@ jobs:
           PATCH
           grep -n "backgroundColor: chromeFallbackFill()" apps/desktop/src/main.ts
 
+      - name: 注入输入框原生列表补丁
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/builder/patches/composer-native-list.patch"
+          test -f "$PATCH" || { echo "missing patch: $PATCH"; exit 1; }
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+          git status --short
+
       - name: 编译并打包
         if: steps.exists.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/dsh-src
@@ -300,6 +317,11 @@ jobs:
             echo "asar 仍含 setVibrancy(sidebar) —— applyBackdrop 未改"; exit 1
           fi
           echo "chromeFallbackFill() 出现 $(grep -a -o 'chromeFallbackFill()' "$ASAR" | wc -l | tr -d ' ') 次"
+          echo "=== 输入框原生列表（产物前端资源）==="
+          if ! grep -r -a -q 'data-composer-list' "$APP/Contents/Resources"; then
+            echo "产物中未找到 data-composer-list —— 列表源码补丁未进打包"; exit 1
+          fi
+          echo "data-composer-list 已打入产物"
           echo "=== smoke: CLI --version ==="
           # dsh 是 POSIX sh 启动脚本，不是 JS；直接执行它，由它自己 exec Electron。
           CLI="$APP/Contents/Resources/runtime/cli/bin/dsh"

@@ -1,0 +1,762 @@
+diff --git a/packages/client/ui-conversation/src/client/input/editor/list-nodes.ts b/packages/client/ui-conversation/src/client/input/editor/list-nodes.ts
+new file mode 100644
+index 00000000..4f14faeb
+--- /dev/null
++++ b/packages/client/ui-conversation/src/client/input/editor/list-nodes.ts
+@@ -0,0 +1,535 @@
++/** Native `<ol>` / `<ul>` and `<li>` Lexical nodes plus list keyboard/transform behavior for the plain-text composer. */
++import type {
++  EditorConfig,
++  LexicalEditor,
++  LexicalNode,
++  NodeKey,
++  RangeSelection,
++  SerializedElementNode,
++  Spread,
++} from 'lexical'
++import {
++  $createParagraphNode,
++  $findMatchingParent,
++  $getRoot,
++  $getSelection,
++  $isParagraphNode,
++  $isRangeSelection,
++  $isTextNode,
++  COMMAND_PRIORITY_LOW,
++  ElementNode,
++  INSERT_LINE_BREAK_COMMAND,
++  INSERT_PARAGRAPH_COMMAND,
++  KEY_BACKSPACE_COMMAND,
++  KEY_SPACE_COMMAND,
++  KEY_TAB_COMMAND,
++} from 'lexical'
++import { mergeRegister } from '@lexical/utils'
++
++/** Supported list container variants. */
++export type ComposerListType = 'number' | 'bullet'
++
++/** JSON form of one ComposerListNode. */
++export type SerializedComposerListNode = Spread<
++  {
++    listType: ComposerListType
++    start: number
++  },
++  SerializedElementNode
++>
++
++/** JSON form of one ComposerListItemNode. */
++export type SerializedComposerListItemNode = Spread<
++  {
++    value: number
++  },
++  SerializedElementNode
++>
++
++const LIST_TRIGGER_RE = /^([1-9]\d{0,2}\.|[-*])$/
++const MAX_LIST_INDENT = 4
++const INDENT_PX = 20
++
++/** One computed list item marker in document order. */
++export interface ListItemMarker {
++  readonly ordinal: number
++  readonly indent: number
++  readonly prefix: string
++}
++
++/** Sync indentation and explicit `<li value>` presentation onto DOM. */
++function syncListItemDOM(node: ComposerListItemNode, dom: HTMLElement): void {
++  const indent = node.getIndent()
++  dom.style.marginInlineStart = indent > 0 ? `${String(indent * INDENT_PX)}px` : ''
++  const value = node.getValue()
++  if (value > 0) dom.setAttribute('value', String(value))
++  else dom.removeAttribute('value')
++}
++
++/** Move `node` and all following siblings from their parent into `target`. */
++function moveSiblingsInto(firstSibling: LexicalNode | null, target: ElementNode): void {
++  let cursor = firstSibling
++  while (cursor !== null) {
++    const next = cursor.getNextSibling()
++    target.append(cursor)
++    cursor = next
++  }
++}
++
++/** Ordered or bulleted container node (`<ol>` / `<ul>`). */
++export class ComposerListNode extends ElementNode {
++  __listType: ComposerListType
++  __start: number
++
++  static override getType(): string {
++    return 'composer-list'
++  }
++
++  static override clone(node: ComposerListNode): ComposerListNode {
++    return new ComposerListNode(node.__listType, node.__start, node.__key)
++  }
++
++  static override importJSON(serialized: SerializedComposerListNode): ComposerListNode {
++    return new ComposerListNode(serialized.listType, serialized.start)
++  }
++
++  constructor(listType: ComposerListType = 'number', start = 1, key?: NodeKey) {
++    super(key)
++    this.__listType = listType
++    this.__start = Math.max(1, start)
++  }
++
++  getListType(): ComposerListType {
++    return this.getLatest().__listType
++  }
++
++  getStart(): number {
++    return this.getLatest().__start
++  }
++
++  override createDOM(_config: EditorConfig): HTMLElement {
++    const el = document.createElement(this.__listType === 'number' ? 'ol' : 'ul')
++    el.setAttribute('data-composer-list', this.__listType)
++    if (this.__listType === 'number' && this.__start !== 1) {
++      el.setAttribute('start', String(this.__start))
++    }
++    return el
++  }
++
++  override updateDOM(prevNode: ComposerListNode, dom: HTMLElement): boolean {
++    if (prevNode.__listType !== this.__listType) return true
++    if (this.__listType === 'number') {
++      if (this.__start !== 1) dom.setAttribute('start', String(this.__start))
++      else dom.removeAttribute('start')
++    }
++    return false
++  }
++
++  override exportJSON(): SerializedComposerListNode {
++    return {
++      ...super.exportJSON(),
++      listType: this.__listType,
++      start: this.__start,
++      type: 'composer-list',
++    }
++  }
++
++  override canBeEmpty(): boolean {
++    return false
++  }
++
++  override isShadowRoot(): boolean {
++    return false
++  }
++}
++
++/** Single list entry (`<li>`) owned by a ComposerListNode. */
++export class ComposerListItemNode extends ElementNode {
++  __value: number
++
++  static override getType(): string {
++    return 'composer-list-item'
++  }
++
++  static override clone(node: ComposerListItemNode): ComposerListItemNode {
++    return new ComposerListItemNode(node.__value, node.__key)
++  }
++
++  static override importJSON(serialized: SerializedComposerListItemNode): ComposerListItemNode {
++    const node = new ComposerListItemNode(serialized.value)
++    node.setIndent(serialized.indent)
++    return node
++  }
++
++  constructor(value = 0, key?: NodeKey) {
++    super(key)
++    this.__value = value
++  }
++
++  getValue(): number {
++    return this.getLatest().__value
++  }
++
++  setValue(value: number): this {
++    const writable = this.getWritable()
++    writable.__value = value
++    return writable
++  }
++
++  override createDOM(_config: EditorConfig): HTMLElement {
++    const el = document.createElement('li')
++    el.setAttribute('data-composer-list-item', 'true')
++    syncListItemDOM(this, el)
++    return el
++  }
++
++  override updateDOM(_prevNode: ComposerListItemNode, dom: HTMLElement): boolean {
++    syncListItemDOM(this, dom)
++    return false
++  }
++
++  override exportJSON(): SerializedComposerListItemNode {
++    return {
++      ...super.exportJSON(),
++      value: this.__value,
++      type: 'composer-list-item',
++    }
++  }
++
++  override isShadowRoot(): boolean {
++    return false
++  }
++
++  override canIndent(): boolean {
++    return true
++  }
++}
++
++export function $createComposerListNode(listType: ComposerListType = 'number', start = 1): ComposerListNode {
++  return new ComposerListNode(listType, start)
++}
++
++export function $isComposerListNode(node: LexicalNode | null | undefined): node is ComposerListNode {
++  return node instanceof ComposerListNode
++}
++
++export function $createComposerListItemNode(indent = 0, value = 0): ComposerListItemNode {
++  const item = new ComposerListItemNode(value)
++  if (indent > 0) item.setIndent(indent)
++  return item
++}
++
++export function $isComposerListItemNode(node: LexicalNode | null | undefined): node is ComposerListItemNode {
++  return node instanceof ComposerListItemNode
++}
++
++/**
++ * Compute Markdown prefixes and rendered ordinals for all items in a list.
++ * Deeper indent levels restart from `1`, while returning to an outer level resumes its sequence.
++ */
++export function computeListItemMarkers(list: ComposerListNode): ReadonlyMap<NodeKey, ListItemMarker> {
++  const markers = new Map<NodeKey, ListItemMarker>()
++  const counters = new Map<number, number>()
++  const listType = list.getListType()
++  const start = list.getStart()
++  let prevIndent = 0
++
++  for (const child of list.getChildren()) {
++    if (!$isComposerListItemNode(child)) continue
++    const indent = Math.max(0, child.getIndent())
++    if (indent > prevIndent) {
++      for (let d = prevIndent + 1; d <= indent; d += 1) counters.delete(d)
++    } else if (indent < prevIndent) {
++      for (let d = indent + 1; d <= prevIndent; d += 1) counters.delete(d)
++    }
++    prevIndent = indent
++    const base = indent === 0 ? start - 1 : 0
++    const ordinal = (counters.get(indent) ?? base) + 1
++    counters.set(indent, ordinal)
++    const pad = '  '.repeat(indent)
++    const prefix = listType === 'number' ? `${pad}${String(ordinal)}. ` : `${pad}- `
++    markers.set(child.getKey(), { ordinal, indent, prefix })
++  }
++  return markers
++}
++
++/** Unwrap one list item into a standalone paragraph at its exact position in the list. */
++function $unwrapListItemToParagraph(item: ComposerListItemNode): void {
++  const parent = item.getParent()
++  const paragraph = $createParagraphNode()
++  moveSiblingsInto(item.getFirstChild(), paragraph)
++
++  if (!$isComposerListNode(parent)) {
++    item.replace(paragraph)
++    paragraph.select(0, 0)
++    return
++  }
++
++  const nextSiblings: ComposerListItemNode[] = []
++  let next = item.getNextSibling()
++  while (next !== null) {
++    const following = next.getNextSibling()
++    if ($isComposerListItemNode(next)) nextSiblings.push(next)
++    next = following
++  }
++
++  const prev = item.getPreviousSibling()
++
++  if (prev === null && nextSiblings.length === 0) {
++    parent.replace(paragraph)
++  } else if (prev === null) {
++    item.remove()
++    parent.insertBefore(paragraph)
++  } else if (nextSiblings.length === 0) {
++    item.remove()
++    parent.insertAfter(paragraph)
++  } else {
++    item.remove()
++    const trailing = $createComposerListNode(parent.getListType(), 1)
++    for (const sibling of nextSiblings) trailing.append(sibling)
++    parent.insertAfter(trailing)
++    parent.insertAfter(paragraph)
++  }
++
++  paragraph.select(0, 0)
++}
++
++/** True when a collapsed caret sits at the very start of `item` before any content. */
++function $caretAtStartOfListItem(selection: RangeSelection, item: ComposerListItemNode): boolean {
++  if (!selection.isCollapsed()) return false
++  const anchor = selection.anchor
++  if (anchor.type === 'element') {
++    return anchor.getNode() === item && anchor.offset === 0
++  }
++  if (anchor.offset !== 0) return false
++  let current: LexicalNode | null = anchor.getNode()
++  while (current !== null && current !== item) {
++    if (current.getPreviousSibling() !== null) return false
++    current = current.getParent()
++  }
++  return current === item
++}
++
++/** Split `item` at `selection` or exit/outdent when empty. */
++function $handleListNewLine(selection: RangeSelection): boolean {
++  if (!selection.isCollapsed()) {
++    selection.removeText()
++  }
++  const fresh = $getSelection()
++  if (!$isRangeSelection(fresh)) return false
++  const item = $findMatchingParent(fresh.anchor.getNode(), $isComposerListItemNode)
++  if (item === null) return false
++
++  if (item.getChildrenSize() === 0 && item.getTextContentSize() === 0) {
++    const indent = item.getIndent()
++    if (indent > 0) {
++      item.setIndent(indent - 1)
++    } else {
++      $unwrapListItemToParagraph(item)
++    }
++    return true
++  }
++
++  const nextItem = $createComposerListItemNode(item.getIndent())
++  const anchor = fresh.anchor
++  if (anchor.type === 'text') {
++    const textNode = anchor.getNode()
++    const size = textNode.getTextContentSize()
++    if (anchor.offset === 0) {
++      moveSiblingsInto(textNode, nextItem)
++    } else if (anchor.offset >= size) {
++      moveSiblingsInto(textNode.getNextSibling(), nextItem)
++    } else {
++      const [, right] = textNode.splitText(anchor.offset)
++      if (right !== undefined) moveSiblingsInto(right, nextItem)
++    }
++  } else {
++    const anchorEl = anchor.getNode()
++    const splitChild = anchorEl === item ? item.getChildAtIndex(anchor.offset) : null
++    moveSiblingsInto(splitChild, nextItem)
++  }
++
++  item.insertAfter(nextItem)
++  nextItem.selectStart()
++  return true
++}
++
++/** Recompute sequential ordinals on `<ol>` items whenever structure or indent changes. */
++function $syncListMarkers(list: ComposerListNode): void {
++  const listType = list.getListType()
++  const markers = computeListItemMarkers(list)
++  for (const child of list.getChildren()) {
++    if (!$isComposerListItemNode(child)) continue
++    const expected = listType === 'number' ? (markers.get(child.getKey())?.ordinal ?? 1) : 0
++    if (child.getValue() !== expected) child.setValue(expected)
++  }
++}
++
++/** Convert `1.`/`-`/`*` + Space at paragraph start into `<ol><li>` or `<ul><li>`. */
++function $tryConvertParagraphToListOnSpace(selection: RangeSelection): boolean {
++  if (!selection.isCollapsed()) return false
++  const anchor = selection.anchor
++  let textNode: LexicalNode | null = null
++  let caretOffset = 0
++  if (anchor.type === 'text') {
++    textNode = anchor.getNode()
++    caretOffset = anchor.offset
++  } else {
++    const anchorEl = anchor.getNode()
++    if ($isParagraphNode(anchorEl) && anchor.offset > 0) {
++      const prev = anchorEl.getChildAtIndex(anchor.offset - 1)
++      if ($isTextNode(prev)) {
++        textNode = prev
++        caretOffset = prev.getTextContentSize()
++      }
++    }
++  }
++  if (!$isTextNode(textNode) || caretOffset === 0 || textNode.getPreviousSibling() !== null) return false
++  const paragraph = textNode.getParent()
++  if (!$isParagraphNode(paragraph) || paragraph.getParent() !== $getRoot()) return false
++
++  const fullText = textNode.getTextContent()
++  const before = fullText.slice(0, caretOffset)
++  const match = LIST_TRIGGER_RE.exec(before)
++  if (match === null) return false
++
++  const marker = match[1]
++  if (marker === undefined) return false
++  const listType: ComposerListType = marker === '-' || marker === '*' ? 'bullet' : 'number'
++  const start = listType === 'number' ? Number(marker.slice(0, -1)) : 1
++
++  const list = $createComposerListNode(listType, start)
++  const item = $createComposerListItemNode(0, listType === 'number' ? start : 0)
++  const remaining = fullText.slice(caretOffset)
++  const trailingSibling = textNode.getNextSibling()
++
++  if (remaining !== '') {
++    textNode.setTextContent(remaining)
++    item.append(textNode)
++    moveSiblingsInto(trailingSibling, item)
++    list.append(item)
++    paragraph.replace(list)
++    textNode.select(0, 0)
++  } else {
++    textNode.remove()
++    moveSiblingsInto(trailingSibling, item)
++    list.append(item)
++    paragraph.replace(list)
++    item.select(0, 0)
++  }
++  return true
++}
++
++/**
++ * Register native list interactions and marker transforms on one composer editor.
++ * Runs below `keymap.ts` (`COMMAND_PRIORITY_CRITICAL`) and above `@lexical/plain-text`
++ * (`COMMAND_PRIORITY_EDITOR`), so submit/popup arbitration stays intact.
++ */
++export function registerComposerList(editor: LexicalEditor): () => void {
++  const onNewLine = (): boolean => {
++    const selection = $getSelection()
++    if (!$isRangeSelection(selection)) return false
++    const anchorItem = $findMatchingParent(selection.anchor.getNode(), $isComposerListItemNode)
++    const focusItem = $findMatchingParent(selection.focus.getNode(), $isComposerListItemNode)
++    if (anchorItem === null || focusItem === null) return false
++    return $handleListNewLine(selection)
++  }
++
++  return mergeRegister(
++    editor.registerNodeTransform(ComposerListNode, (list) => {
++      for (const child of list.getChildren()) {
++        if ($isComposerListItemNode(child)) continue
++        const item = $createComposerListItemNode(0)
++        child.insertBefore(item)
++        item.append(child)
++      }
++      if (list.getChildrenSize() === 0) {
++        list.remove()
++        return
++      }
++      $syncListMarkers(list)
++    }),
++    editor.registerNodeTransform(ComposerListItemNode, (item) => {
++      const parent = item.getParent()
++      if (parent === null) return
++      if (!$isComposerListNode(parent)) {
++        const list = $createComposerListNode('bullet', 1)
++        item.insertBefore(list)
++        list.append(item)
++        $syncListMarkers(list)
++        return
++      }
++      $syncListMarkers(parent)
++    }),
++    editor.registerCommand(
++      KEY_SPACE_COMMAND,
++      (event) => {
++        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false
++        const selection = $getSelection()
++        if (!$isRangeSelection(selection)) return false
++        if (!$tryConvertParagraphToListOnSpace(selection)) return false
++        event.preventDefault()
++        return true
++      },
++      COMMAND_PRIORITY_LOW,
++    ),
++    editor.registerCommand(INSERT_LINE_BREAK_COMMAND, onNewLine, COMMAND_PRIORITY_LOW),
++    editor.registerCommand(INSERT_PARAGRAPH_COMMAND, onNewLine, COMMAND_PRIORITY_LOW),
++    editor.registerCommand(
++      KEY_TAB_COMMAND,
++      (event) => {
++        const selection = $getSelection()
++        if (!$isRangeSelection(selection)) return false
++        const anchorItem = $findMatchingParent(selection.anchor.getNode(), $isComposerListItemNode)
++        const focusItem = $findMatchingParent(selection.focus.getNode(), $isComposerListItemNode)
++        if (anchorItem === null || focusItem === null) return false
++        event.preventDefault()
++
++        const seen = new Set<NodeKey>()
++        const items: ComposerListItemNode[] = []
++        for (const node of selection.getNodes()) {
++          const item = $isComposerListItemNode(node)
++            ? node
++            : $findMatchingParent(node, $isComposerListItemNode)
++          if (item !== null && !seen.has(item.getKey())) {
++            seen.add(item.getKey())
++            items.push(item)
++          }
++        }
++        if (items.length === 0) items.push(anchorItem)
++        for (const item of items) {
++          const current = item.getIndent()
++          const next = event.shiftKey
++            ? Math.max(0, current - 1)
++            : Math.min(MAX_LIST_INDENT, current + 1)
++          if (next !== current) item.setIndent(next)
++        }
++        return true
++      },
++      COMMAND_PRIORITY_LOW,
++    ),
++    editor.registerCommand(
++      KEY_BACKSPACE_COMMAND,
++      (event) => {
++        const selection = $getSelection()
++        if (!$isRangeSelection(selection) || !selection.isCollapsed()) return false
++        const item = $findMatchingParent(selection.anchor.getNode(), $isComposerListItemNode)
++        if (item === null || !$caretAtStartOfListItem(selection, item)) return false
++        event.preventDefault()
++        const indent = item.getIndent()
++        if (indent > 0) {
++          item.setIndent(indent - 1)
++        } else {
++          $unwrapListItemToParagraph(item)
++        }
++        return true
++      },
++      COMMAND_PRIORITY_LOW,
++    ),
++    editor.registerCommand(
++      KEY_SPACE_COMMAND,
++      () => false,
++      COMMAND_PRIORITY_LOW,
++    ),
++  )
++}
+diff --git a/packages/client/ui-conversation/src/client/input/editor/projection.ts b/packages/client/ui-conversation/src/client/input/editor/projection.ts
+index 4c3b2462..b86a2794 100644
+--- a/packages/client/ui-conversation/src/client/input/editor/projection.ts
++++ b/packages/client/ui-conversation/src/client/input/editor/projection.ts
+@@ -16,14 +16,18 @@ import type { CommandClaim } from '../../contract/input.ts'
+ import { $isQuoteNode } from './QuoteNode.tsx'
+ import { $isReferenceChipNode } from './chip-node.tsx'
+ import { $isCommandChipNode } from './command-chip-node.tsx'
++import { $isComposerListItemNode, $isComposerListNode, computeListItemMarkers } from './list-nodes.ts'
+ 
+ /** The detect-projection stand-in for one chip (object replacement character). */
+ export const ATOMIC_CHAR = '￼'
+ 
+ /** One leaf (or gap) of the composer document in projection coordinates. */
+ export interface ComposerSegment {
+-  /** text/linebreak carry a node; chip is atomic; gap is the newline between block elements. */
+-  readonly kind: 'text' | 'chip' | 'linebreak' | 'gap'
++  /**
++   * text/linebreak carry a node; chip is atomic; gap separates block elements;
++   * prefix emits list markers only in clipboard coordinates.
++   */
++  readonly kind: 'text' | 'chip' | 'linebreak' | 'gap' | 'prefix'
+   /** The backing node; null only for gap. */
+   readonly node: LexicalNode | null
+   readonly detectStart: number
+@@ -77,11 +81,50 @@ export function $composerLayout(): ComposerLayout {
+     clipboard += clipboardPiece
+   }
+ 
++  const pushGap = (before: LexicalNode, after: LexicalNode): void => {
++    let tail: LexicalNode = before
++    while ($isComposerListNode(tail)) {
++      const lastChild = tail.getLastChild()
++      if (lastChild === null) break
++      tail = lastChild
++    }
++    segments.push({
++      kind: 'gap',
++      node: null,
++      detectStart: detect.length,
++      detectLength: 1,
++      clipboardStart: clipboard.length,
++      clipboardLength: 1,
++      gapBetween: { before: tail.getKey(), after: after.getKey() },
++    })
++    detect += '\n'
++    clipboard += '\n'
++  }
++
+   const walkElement = (element: ElementNode): void => {
+     const start = detect.length
+     const kids = element.getChildren()
+     children.set(element.getKey(), kids.map(kid => kid.getKey()))
+-    for (const kid of kids) {
++    const listMarkers = $isComposerListNode(element) ? computeListItemMarkers(element) : null
++    kids.forEach((kid, index) => {
++      if (listMarkers !== null) {
++        const previous = kids[index - 1]
++        if (index > 0 && previous !== undefined) pushGap(previous, kid)
++        if ($isComposerListItemNode(kid)) {
++          const marker = listMarkers.get(kid.getKey())
++          if (marker !== undefined && marker.prefix !== '') {
++            segments.push({
++              kind: 'prefix',
++              node: kid,
++              detectStart: detect.length,
++              detectLength: 0,
++              clipboardStart: clipboard.length,
++              clipboardLength: marker.prefix.length,
++            })
++            clipboard += marker.prefix
++          }
++        }
++      }
+       if ($isReferenceChipNode(kid) || $isCommandChipNode(kid) || $isQuoteNode(kid)) {
+         pushLeaf('chip', kid, ATOMIC_CHAR, kid.getTextContent())
+       } else if ($isTextNode(kid)) {
+@@ -90,12 +133,11 @@ export function $composerLayout(): ComposerLayout {
+       } else if ($isLineBreakNode(kid)) {
+         pushLeaf('linebreak', kid, '\n', '\n')
+       } else if ($isElementNode(kid)) {
+-        /* v8 ignore next 4 -- plain-text composition nests no block elements today; the walk stays total for imported states. */
+         walkElement(kid)
+       }
+       // Unknown inline decorators contribute nothing: this composer registers
+       // no other decorator type, so the arm is unreachable by construction.
+-    }
++    })
+     bounds.set(element.getKey(), { start, end: detect.length })
+   }
+ 
+@@ -106,17 +148,7 @@ export function $composerLayout(): ComposerLayout {
+   blocks.forEach((block, index) => {
+     const previous = blocks[index - 1]
+     if (index > 0 && previous !== undefined) {
+-      segments.push({
+-        kind: 'gap',
+-        node: null,
+-        detectStart: detect.length,
+-        detectLength: 1,
+-        clipboardStart: clipboard.length,
+-        clipboardLength: 1,
+-        gapBetween: { before: previous.getKey(), after: block.getKey() },
+-      })
+-      detect += '\n'
+-      clipboard += '\n'
++      pushGap(previous, block)
+     }
+     if ($isElementNode(block)) walkElement(block)
+   })
+@@ -147,7 +179,7 @@ export function detectOffsetOfClipboardOffset(layout: ComposerLayout, clipboardO
+     const end = segment.clipboardStart + segment.clipboardLength
+     if (clipboardOffset > end) continue
+     if (clipboardOffset === end) return segment.detectStart + segment.detectLength
+-    if (segment.kind === 'chip') return segment.detectStart + segment.detectLength
++    if (segment.kind === 'chip' || segment.kind === 'prefix') return segment.detectStart + segment.detectLength
+     return segment.detectStart + (clipboardOffset - segment.clipboardStart)
+   }
+   return layout.detectLength
+diff --git a/packages/client/ui-conversation/src/client/input/editor/runtime.ts b/packages/client/ui-conversation/src/client/input/editor/runtime.ts
+index e81b335e..da1fe464 100644
+--- a/packages/client/ui-conversation/src/client/input/editor/runtime.ts
++++ b/packages/client/ui-conversation/src/client/input/editor/runtime.ts
+@@ -22,6 +22,7 @@ import { ReferenceChipNode, $createReferenceChipNode } from './chip-node.tsx'
+ import { CommandChipNode, $createCommandChipNode, registerCommandChipSeat } from './command-chip-node.tsx'
+ import { registerCommandChipSelection } from './command-chip-selection.ts'
+ import { registerTextRefDecoration, rescanTextRefs, TextRefNode } from './text-ref.ts'
++import { ComposerListItemNode, ComposerListNode, $isComposerListNode, registerComposerList } from './list-nodes.ts'
+ import type { EditorProjection } from './projection.ts'
+ import { $composerLayout, $projectComposer, detectOffsetOfClipboardOffset } from './projection.ts'
+ import { $replaceDetectSpanWithNodes, $replaceDetectSpanWithText } from './span-map.ts'
+@@ -87,7 +88,7 @@ export class DraftEditorRuntime {
+   constructor(private readonly deps: DraftEditorRuntimeDeps) {
+     this.editor = createEditor({
+       namespace: 'dsh-composer',
+-      nodes: [ReferenceChipNode, CommandChipNode, TextRefNode, QuoteNode],
++      nodes: [ReferenceChipNode, CommandChipNode, TextRefNode, QuoteNode, ComposerListNode, ComposerListItemNode],
+       onError: (error) => { throw error },
+     })
+   }
+@@ -107,6 +108,7 @@ export class DraftEditorRuntime {
+     }
+     const unregister = mergeRegister(
+       registerPlainText(this.editor),
++      registerComposerList(this.editor),
+       this.editor.registerNodeTransform(QuoteNode, (node) => { node.setLabels(this.deps.quoteLabels()) }),
+       this.editor.registerCommand(REMOVE_QUOTE_COMMAND, key => this.removeQuote(key), COMMAND_PRIORITY_CRITICAL),
+       this.editor.registerCommand(KEY_BACKSPACE_COMMAND, event => this.deleteAdjacentQuote(event, true), COMMAND_PRIORITY_BEFORE_CRITICAL),
+@@ -431,6 +433,14 @@ export class DraftEditorRuntime {
+         $replaceDetectSpanWithText(
+           { start: 0, end: detectOffsetOfClipboardOffset(layout, length) }, '',
+         )
++        const root = $getRoot()
++        if (root.getChildren().some($isComposerListNode)
++          && root.getTextContentSize() === 0
++          && $projectComposer(key => this.occurrenceIdOf(key)).occurrences.length === 0
++          && $projectComposer(key => this.occurrenceIdOf(key)).quotes.length === 0) {
++          root.clear()
++          root.selectEnd()
++        }
+         return
+       }
+       const root = $getRoot()
+diff --git a/packages/client/ui-conversation/src/client/input/editor/span-map.ts b/packages/client/ui-conversation/src/client/input/editor/span-map.ts
+index fa715eb7..33b76751 100644
+--- a/packages/client/ui-conversation/src/client/input/editor/span-map.ts
++++ b/packages/client/ui-conversation/src/client/input/editor/span-map.ts
+@@ -10,6 +10,7 @@ import type { LexicalNode, RangeSelection } from 'lexical'
+ import { $createRangeSelection, $getRoot, $setSelection } from 'lexical'
+ import type { ComposerLayout } from './projection.ts'
+ import { $composerLayout } from './projection.ts'
++import { $isComposerListNode } from './list-nodes.ts'
+ 
+ /** Half-open [start, end) range in detect coordinates (TokenSpan's plane). */
+ export interface DetectSpan {
+@@ -55,8 +56,14 @@ function resolvePoint(layout: ComposerLayout, offset: number): ResolvedPoint | n
+   }
+   // offset === detectLength: the end of the last block (or the empty root).
+   const blocks = $getRoot().getChildren()
+-  const last = blocks[blocks.length - 1]
+-  if (last === undefined) return { key: $getRoot().getKey(), offset: 0, type: 'element' }
++  const lastBlock = blocks[blocks.length - 1]
++  if (lastBlock === undefined) return { key: $getRoot().getKey(), offset: 0, type: 'element' }
++  let last: LexicalNode = lastBlock
++  while ($isComposerListNode(last)) {
++    const tail: LexicalNode | null = last.getLastChild()
++    if (tail === null) break
++    last = tail
++  }
+   return { key: last.getKey(), offset: layout.children.get(last.getKey())?.length ?? 0, type: 'element' }
+ }
+ 
+diff --git a/packages/client/ui-conversation/src/client/skeleton/InputBar.module.css b/packages/client/ui-conversation/src/client/skeleton/InputBar.module.css
+index fc64245a..18535fdd 100644
+--- a/packages/client/ui-conversation/src/client/skeleton/InputBar.module.css
++++ b/packages/client/ui-conversation/src/client/skeleton/InputBar.module.css
+@@ -207,6 +207,24 @@
+   margin: 0;
+ }
+ 
++.input ol,
++.input ul {
++  margin: 0;
++  padding-inline-start: 24px;
++}
++
++.input ol {
++  list-style-type: decimal;
++}
++
++.input ul {
++  list-style-type: disc;
++}
++
++.input li {
++  margin: 0;
++}
++
+ /* Claim ghost hint as generated content after the last paragraph: the bar
+    sets --dsh-composer-hint (a quoted string) while the claim's args are
+    blank; without the variable the declaration is invalid and nothing shows. */
